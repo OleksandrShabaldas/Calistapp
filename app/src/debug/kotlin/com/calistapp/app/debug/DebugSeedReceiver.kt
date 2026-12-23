@@ -9,7 +9,13 @@ import com.calistapp.app.data.insights.InsightsPrefsRepository
 import com.calistapp.core.medals.MedalEngine
 import com.calistapp.core.model.HrZone
 import com.calistapp.core.model.WeatherSnapshot
+import com.calistapp.app.data.sync.LiveSessionBus
 import com.calistapp.app.data.session.SessionRepository
+import com.calistapp.core.sync.ControlPayload
+import com.calistapp.core.sync.HrBatchPayload
+import com.calistapp.core.sync.SessionStatePayload
+import com.calistapp.core.sync.WearJson
+import com.calistapp.core.sync.WearSync
 import com.calistapp.core.model.Exercise
 import com.calistapp.core.model.ExerciseMeasure
 import com.calistapp.core.model.ExerciseType
@@ -41,9 +47,9 @@ import kotlin.random.Random
  *
  * Scenarios: `empty`, `week2` (training under way, nothing struck), `nine` (about four months, the
  * typical case, nine or so medals), `heavy` (a year and a half, long Cyrillic names, weighted work: the
- * worst case), `unlock` (`nine`, then one session today that strikes two new medals). Every scenario
- * then re-runs the medal baseline, exactly as a first launch would: what the history already holds is
- * marked seen, so only `unlock`'s last session plays the unlock moment. Only ever adds or removes its own
+ * worst case), `unlock` (`nine`, then one session today that strikes two new medals), `weekly` (one
+ * session a week for ten weeks: what the coach may plan around). Every scenario then re-runs the medal
+ * baseline, exactly as a first launch would: what the history already holds is marked seen, so only `unlock`'s last session plays the unlock moment. Only ever adds or removes its own
  * `seed-` sessions, so real history on the device is never touched.
  */
 @AndroidEntryPoint
@@ -53,7 +59,20 @@ class DebugSeedReceiver : BroadcastReceiver() {
     @Inject lateinit var exercises: ExerciseRepository
     @Inject lateinit var prefs: InsightsPrefsRepository
 
+    @Inject lateinit var bus: LiveSessionBus
+
     override fun onReceive(context: Context, intent: Intent) {
+        // A message as the watch would send it, for testing the pair with one emulator at a time:
+        //     --es path /calistapp/control --es message <base64 JSON>
+        intent.getStringExtra("message")?.let { b64 ->
+            val data = android.util.Base64.decode(b64, android.util.Base64.DEFAULT).decodeToString()
+            when (intent.getStringExtra("path")) {
+                WearSync.PATH_CONTROL -> bus.onControl(WearJson.decodeFromString(ControlPayload.serializer(), data))
+                WearSync.PATH_SESSION_STATE -> bus.onState(WearJson.decodeFromString(SessionStatePayload.serializer(), data))
+                WearSync.PATH_HR_BATCH -> WearJson.decodeFromString(HrBatchPayload.serializer(), data).let { bus.onHrBatch(it.sessionId, it.samples) }
+            }
+            return
+        }
         val scenario = intent.getStringExtra("scenario") ?: "nine"
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
@@ -108,6 +127,7 @@ private class DemoHistory(private val catalog: List<Exercise>) {
         val list = when (scenario) {
             "empty" -> emptyList()
             "week2" -> week2()
+            "weekly" -> weekly()
             "heavy" -> heavy()
             else -> typical()  // "nine", "unlock"
 
@@ -123,6 +143,25 @@ private class DemoHistory(private val catalog: List<Exercise>) {
     private fun week2(): List<WorkoutSession> = listOf(11, 8, 5, 2).mapIndexed { i, back ->
         session(today.minusDays(back.toLong()), "Upper", listOf(Set(row, 10), Set(pushup, 19 + i), Set(pushup, 15), Set(dip, 8 + i), Set(squat, 20)), rpe = 6, hr = 138, rec = 20 + i)
     }
+
+    /**
+     * One full-body session a week for ten weeks, the last one today: someone who manages a single
+     * training day. The coach must plan inside that, not towards three.
+     */
+    private fun weekly(): List<WorkoutSession> {
+        val split = find("Bulgarian Split Squat", "Split Squat")
+        return (9 downTo 0).map { back ->
+            session(
+                today.minusWeeks(back.toLong()), "Full-body Calisthenics",
+                listOf(Set(pullup, 6 + (back % 2), kg = 5.0), Set(split, 20, kg = 15.0), Set(pushup, 22), Set(dip, 8), Set(lsit, 15)),
+                rpe = 8, hr = 127, rec = 18, at = if (back == 0) LocalTime.now(zone).minusMinutes(70) else LocalTime.of(10, 10),
+                // A saved analysis from before the coach knew any of this.
+            ).let { if (back == 0) it.copy(aiInsight = OLD_ADVICE, aiInsightAtMs = System.currentTimeMillis()) else it }
+        }
+    }
+
+    private val OLD_ADVICE = "**Actionable Programming Strategy**\nTo rebuild chronic workload safely, move away from high-rep single " +
+        "marathon sets. Aim for 3 structured sessions this coming week.\n\n**Key Variable to Monitor**\nTraining frequency over acute session strain."
 
     /** Today, after the `nine` history: 16 pull-ups (Pull-ups 15, silver) and 52 push-ups (Push-ups 50). */
     fun unlockSession(): WorkoutSession = session(

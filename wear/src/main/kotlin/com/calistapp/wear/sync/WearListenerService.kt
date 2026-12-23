@@ -51,6 +51,9 @@ class WearListenerService : WearableListenerService() {
 
     override fun onDataChanged(events: DataEventBuffer) {
         events.forEach { event ->
+            if (event.type == DataEvent.TYPE_CHANGED && event.dataItem.uri.path == WearSync.PATH_LIBRARY) {
+                event.dataItem.data?.let(WearLibraryHolder::update)
+            }
             if (event.type == DataEvent.TYPE_CHANGED && event.dataItem.uri.path == WearSync.PATH_PROFILE) {
                 event.dataItem.data?.let { bytes ->
                     runCatching {

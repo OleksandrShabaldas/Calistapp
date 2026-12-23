@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -57,17 +59,23 @@ import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.calistapp.app.data.recommend.Conditions
-import com.calistapp.app.ui.common.FitText
 import com.calistapp.app.ui.theme.Ash
 import com.calistapp.app.ui.theme.AshFaint
+import com.calistapp.app.ui.theme.Body
 import com.calistapp.app.ui.theme.Display
 import com.calistapp.app.ui.theme.FlameHot
 import com.calistapp.app.ui.theme.Sky
@@ -88,6 +96,12 @@ import kotlinx.coroutines.delay
 
 private val RingDiameter = 118.dp
 private val RingStroke = 9.dp
+
+/** The lens is 86 % of the space inside the ring — the same proportion [lensRadius] draws. */
+private val LensDiameter = (RingDiameter - RingStroke * 2) * 0.86f
+
+/** Where the verdict's letters stand: just inside the lens's rim, parallel to it. */
+private val VerdictRadius = 35.5.dp
 
 /**
  * One glass gauge. [progress] fills the ring (animated), [accent] tints ring, glow and glass; [done]
@@ -132,7 +146,7 @@ fun GlassGauge(
             drawLens(sheen.value, tint)
             if (done) drawGlassCheck(drawn.value, tint)
         }
-        Box(Modifier.widthIn(max = 80.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.widthIn(max = LensDiameter), contentAlignment = Alignment.Center) {
             AnimatedContent(
                 targetState = done to contentKey,
                 transitionSpec = { (fadeIn(tween(240)) + scaleIn(initialScale = 0.9f)) togetherWith (fadeOut(tween(200)) + scaleOut(targetScale = 1.12f)) },
@@ -142,40 +156,68 @@ fun GlassGauge(
     }
 }
 
-/** The headline + caps-verdict stack used in every lens. */
+/** The headline with its caps verdict set along the bottom of the glass — used in every lens. */
 @Composable
 private fun LensStack(headline: String, verdict: String, accent: Color, icon: ImageVector? = null, headlineSize: Int = 32) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        if (icon != null) {
-            Icon(
-                icon,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.92f),
-                modifier = Modifier.size(17.dp),
+    Box(Modifier.requiredSize(LensDiameter), contentAlignment = Alignment.Center) {
+        // Lifted off centre to leave the curve its room.
+        Column(Modifier.offset(y = if (icon != null) (-9.5).dp else (-5).dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            if (icon != null) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.size(17.dp),
+                )
+                Spacer(Modifier.height(1.dp))
+            }
+            Text(
+                headline,
+                style = TextStyle(
+                    fontFamily = Display,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = headlineSize.sp,
+                    lineHeight = (headlineSize + 2).sp,
+                    letterSpacing = (-1).sp,
+                    shadow = Shadow(Color.Black.copy(alpha = 0.4f), Offset(0f, 3f), 10f),
+                ),
+                color = Color.White,
             )
-            Spacer(Modifier.height(1.dp))
         }
-        Text(
-            headline,
-            style = TextStyle(
-                fontFamily = Display,
-                fontWeight = FontWeight.Bold,
-                fontSize = headlineSize.sp,
-                lineHeight = (headlineSize + 2).sp,
-                letterSpacing = (-1).sp,
-                shadow = Shadow(Color.Black.copy(alpha = 0.4f), Offset(0f, 3f), 10f),
-            ),
-            color = Color.White,
-        )
-        Spacer(Modifier.height(1.dp))
-        FitText(
-            verdict,
-            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp, fontWeight = FontWeight.SemiBold),
-            color = lerp(accent, Color.White, 0.72f),
-            minFontSize = 7.sp,
-        )
+        ArcVerdict(verdict, lerp(accent, Color.White, 0.72f))
     }
 }
+
+/**
+ * The verdict on a smile-shaped baseline, concentric with the ring, so it follows the glass instead of
+ * cutting across it (set flat, OUTDOOR ran into the rim). A long one ("ADD LOCATION") gets smaller
+ * rather than climbing the sides into the headline.
+ */
+@Composable
+private fun ArcVerdict(text: String, color: Color) {
+    val resolver = LocalFontFamilyResolver.current
+    val typeface by remember(resolver) { resolver.resolve(Body, FontWeight.SemiBold) }
+    val paint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
+    Canvas(Modifier.requiredSize(LensDiameter).semantics { contentDescription = text }) {
+        val r = VerdictRadius.toPx()
+        paint.typeface = typeface as? android.graphics.Typeface
+        paint.color = color.toArgb()
+        paint.letterSpacing = 0.16f
+        paint.textSize = 10.sp.toPx()
+        val longest = r * Math.toRadians(VERDICT_MAX_DEGREES).toFloat()
+        val wanted = paint.measureText(text)
+        if (wanted > longest) paint.textSize *= longest / wanted
+        // Left to right underneath the centre: from 9 o'clock, anticlockwise through 6, to 3.
+        val arc = android.graphics.Path().apply {
+            addArc(center.x - r, center.y - r, center.x + r, center.y + r, 180f, -180f)
+        }
+        val start = (Math.PI.toFloat() * r - paint.measureText(text)) / 2f
+        drawIntoCanvas { it.nativeCanvas.drawTextOnPath(text, arc, start, 0f, paint) }
+    }
+}
+
+/** How far round the glass a verdict may run before it shrinks instead. */
+private const val VERDICT_MAX_DEGREES = 130.0
 
 /** Readiness: the score in the lens, or the glass check once today's workout is done. */
 @Composable

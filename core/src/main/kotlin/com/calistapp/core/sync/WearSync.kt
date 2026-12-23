@@ -34,6 +34,9 @@ object WearSync {
     /** Phone → watch: the user's profile (via DataClient so it persists and syncs on reconnect). */
     const val PATH_PROFILE = "/calistapp/profile"
 
+    /** Phone → watch: saved workouts, the coming days' plan and the last result — a gzipped [WatchLibrary] (DataClient). */
+    const val PATH_LIBRARY = "/calistapp/library"
+
     const val CAPABILITY_PHONE = "calistapp_phone_app"
     const val CAPABILITY_WEAR = "calistapp_wear_app"
 }
@@ -72,6 +75,11 @@ data class SessionStatePayload(
     /** Reps counted in the current block, and which set of that exercise it is. */
     val currentReps: Int = 0,
     val setIndex: Int = 0,
+    /**
+     * True while no phone has ever acknowledged this workout (started with the phone away). The phone
+     * stops workouts it doesn't know as left-over ghosts; this one is real, so it leaves it running.
+     */
+    val unclaimed: Boolean = false,
 )
 
 @Serializable
@@ -107,6 +115,16 @@ enum class ControlCommand {
      * and answers with a [SYNC_PLAN] carrying its progress, which the watch adopts.
      */
     SKIP_SET,
+
+    /**
+     * Either direction, mid-set: the rep counter was changed by hand. Without it each device ended a set
+     * with its own number, and the last to speak won: reps corrected on the phone were overwritten by
+     * the target when the set was finished on the wrist.
+     */
+    SYNC_REPS,
+
+    /** Watch → phone: how hard the set at [ControlPayload.slotId] / [ControlPayload.setIndex] was, 1–10 in [ControlPayload.effort]. */
+    RATE_SET,
 
     /** Watch → phone: the watch's "do it later" for the slot in [ControlPayload.slotId]. */
     DEFER,
@@ -171,4 +189,11 @@ data class ControlPayload(
      * the phone's Reconnect — so the watch's clock matches instead of restarting at zero.
      */
     val sessionStartMs: Long? = null,
+    /** RATE_SET: rate of perceived exertion, 1–10. */
+    val effort: Int? = null,
+    /**
+     * START and SYNC_PLAN: the reps this workout was done with last time, slot → set → reps, when "start
+     * from last time" is on. The watch opens each set on them, as the phone does.
+     */
+    val previousReps: Map<String, Map<Int, Int>>? = null,
 )

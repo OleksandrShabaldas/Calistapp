@@ -1,9 +1,20 @@
 package com.calistapp.app.ui.detail
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -59,14 +71,19 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
+import com.calistapp.app.ui.common.GlowBox
 import com.calistapp.app.ui.common.GlowIcon
+import com.calistapp.app.ui.common.HelpDot
 import com.calistapp.app.ui.common.glow
 import com.calistapp.app.ui.theme.Ash
 import com.calistapp.app.ui.theme.Chalk
 import com.calistapp.app.ui.theme.Coral
 import com.calistapp.app.ui.theme.Flame
+import com.calistapp.app.ui.theme.FlameGlow
 import com.calistapp.app.ui.theme.FlameHot
+import com.calistapp.app.ui.theme.Onyx
 import com.calistapp.app.ui.theme.OnyxRaised
+import com.calistapp.core.progress.TrainingRhythm
 import java.util.concurrent.TimeUnit
 
 /**
@@ -82,11 +99,16 @@ fun AiCoachSheet(
     aiState: AiUiState,
     generatedAtMs: Long?,
     onRegenerate: () -> Unit,
+    days: CoachDays,
+    onDays: (Int) -> Unit,
+    onSkipDays: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var confirmRegen by remember { mutableStateOf(false) }
     val loading = aiState is AiUiState.Loading
     val error = (aiState as? AiUiState.Error)?.message
+    // Open while there's a question to answer; "Change" opens it again.
+    var asking by remember(days) { mutableStateOf(days.ask) }
 
     GestureModalSheet(onDismissRequest = onDismiss, containerColor = OnyxRaised) {
         Column(
@@ -124,6 +146,14 @@ fun AiCoachSheet(
                 Modifier.fillMaxWidth().heightIn(max = maxBody).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                TrainingDays(
+                    days = days,
+                    asking = asking && !loading,
+                    rewrites = insight != null,
+                    onChange = { if (!loading) asking = true },
+                    onPick = { asking = false; onDays(it) },
+                    onSkip = { asking = false; onSkipDays() },
+                )
                 when {
                     loading -> LoadingBlock()
                     error != null -> ErrorBlock(error, onRetry = onRegenerate)
@@ -131,6 +161,7 @@ fun AiCoachSheet(
                         CoachBody(insight)
                         Footer(generatedAtMs)
                     }
+                    asking -> Unit // The question is the content until it's answered.
                     else -> Text(
                         "Tap analyze to get a read on this session.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -155,6 +186,115 @@ fun AiCoachSheet(
         )
     }
 }
+
+/**
+ * How many days a week the coach may plan for: the question while it's open, otherwise one quiet line
+ * saying what it's planning around. The coach used to prescribe an ideal week; this is where the real
+ * one comes from.
+ */
+@Composable
+private fun TrainingDays(
+    days: CoachDays,
+    asking: Boolean,
+    /** Answering replaces an analysis that's already here, so say so before the tap. */
+    rewrites: Boolean,
+    onChange: () -> Unit,
+    onPick: (Int) -> Unit,
+    onSkip: () -> Unit,
+) {
+    AnimatedContent(
+        targetState = asking,
+        transitionSpec = {
+            (fadeIn(tween(200, delayMillis = 40)) togetherWith fadeOut(tween(110))) using
+                SizeTransform(clip = false) { _, _ -> tween(260, easing = CoachEase) }
+        },
+        label = "training-days",
+    ) { open ->
+        if (open) {
+            Column(
+                Modifier.fillMaxWidth().background(QuestionSurface, RoundedCornerShape(18.dp)).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "How many days fit your life right now?",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Chalk,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    HelpDot("The coach never plans more training days than this. Change it any time, here or in Settings under Goals.")
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (1..TrainingRhythm.OPEN_ENDED).forEach { n ->
+                        DayChip(n, selected = days.chosen?.coerceAtMost(TrainingRhythm.OPEN_ENDED) == n, Modifier.weight(1f)) { onPick(n) }
+                    }
+                }
+                val lately = days.rhythm?.let { "Lately you've trained $it." }
+                val warning = if (rewrites) "Your answer rewrites this analysis and spends one AI request." else null
+                listOfNotNull(lately, warning).takeIf { it.isNotEmpty() }?.let {
+                    Text(it.joinToString(" "), style = MaterialTheme.typography.bodySmall, color = Ash)
+                }
+                if (days.chosen == null) {
+                    TextButton(onClick = onSkip, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                        Text(if (days.rhythm != null) "Go by that instead" else "Skip for now", color = Ash, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        } else {
+            val shape = RoundedCornerShape(12.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(QuestionSurface)
+                    .clickable(onClickLabel = "Change training days", onClick = onChange)
+                    .heightIn(min = 44.dp)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    when (val n = days.chosen) {
+                        null -> "Planning around how often you train"
+                        1 -> "Planning for 1 day a week"
+                        else -> "Planning for $n${if (n == TrainingRhythm.OPEN_ENDED) "+" else ""} days a week"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Chalk,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("Change", style = MaterialTheme.typography.labelLarge, color = FlameHot)
+            }
+        }
+    }
+}
+
+/** One answer. The chosen one is lit and glows; every one of them gives under the finger. */
+@Composable
+private fun DayChip(n: Int, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.95f else 1f, spring(dampingRatio = 0.7f, stiffness = 900f), label = "press")
+    val shape = RoundedCornerShape(14.dp)
+    val label = if (n == TrainingRhythm.OPEN_ENDED) "$n+" else "$n"
+    val chip: @Composable (Modifier) -> Unit = { m ->
+        Box(
+            m
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(shape)
+                .then(if (selected) Modifier.background(Brush.verticalGradient(listOf(FlameGlow, FlameHot))) else Modifier.background(Chalk.copy(alpha = 0.07f)))
+                .clickable(interactionSource = interaction, indication = null, onClickLabel = if (n == 1) "1 day a week" else "$label days a week", onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, style = MaterialTheme.typography.titleLarge, color = if (selected) Onyx else Chalk)
+        }
+    }
+    val press = modifier.graphicsLayer { scaleX = scale; scaleY = scale }
+    if (selected) GlowBox(FlameHot, shape, glowRadius = 9.dp, glowAlpha = 0.5f, modifier = press) { chip(Modifier) } else chip(press)
+}
+
+private val QuestionSurface = Color(0xFF1F1E23)
+private val CoachEase = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
 
 @Composable
 private fun LoadingBlock() {

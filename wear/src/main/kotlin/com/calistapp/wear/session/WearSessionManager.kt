@@ -13,6 +13,7 @@ import com.calistapp.core.model.SegmentType
 import com.calistapp.core.model.SessionStatus
 import com.calistapp.core.model.SessionSummary
 import com.calistapp.core.model.SkipReason
+import com.calistapp.core.model.SlotPhase
 import com.calistapp.core.model.WorkoutPlan
 import com.calistapp.core.model.mergeReadings
 import com.calistapp.core.sync.ControlCommand
@@ -41,6 +42,17 @@ import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.concurrent.Executors
 
+/** A workout that has just ended, kept on screen until it's closed. */
+data class FinishedWorkout(
+    val name: String,
+    val kcal: Int,
+    val reps: Int,
+    val avgBpm: Int,
+    val durationMs: Long,
+    /** The phone has it. False when it ran start to finish with no phone: nothing keeps it yet. */
+    val saved: Boolean,
+)
+
 /** Everything the watch UI needs to render a live workout. */
 data class WearSessionState(
     val running: Boolean = false,
@@ -66,10 +78,32 @@ data class WearSessionState(
     val summary: SessionSummary = SessionSummary.EMPTY,
     /** Whether the phone is currently reachable. */
     val phoneLinked: Boolean = false,
+    /** The first look for a phone has come back; before that, "not linked" only means "not known yet". */
+    val linkKnown: Boolean = false,
     /** A manual reconnect is in flight. */
     val linkRefreshing: Boolean = false,
     /** Seconds left on the lead-in before work starts, or null when not counting down. */
     val countdownSeconds: Int? = null,
+    /** When the block in progress began, moved along by any pause — the rest stopwatch and a hold read it. */
+    val segmentStartMs: Long = 0,
+    /** Highest heart rate of the last work block, for how far it has come down since. */
+    val peakBpm: Int = 0,
+    /** The reps have been changed by hand this set; until then they're last time's, shown dimmed. */
+    val repsTouched: Boolean = false,
+    /** Reps this workout was done with last time, from the phone (slot → set → reps). */
+    val previousReps: Map<String, Map<Int, Int>> = emptyMap(),
+    /** An exercise chosen from the list, worked next whatever the plan would have picked. */
+    val picked: NextUp? = null,
+    /** The set just finished here, waiting for "How hard?". */
+    val rating: NextUp? = null,
+    /** The last effort given, where the dial opens next time. */
+    val lastEffort: Int = DEFAULT_EFFORT,
+    /** Reps logged so far, and how many work blocks: a workout with no plan has only the latter. */
+    val repsLogged: Int = 0,
+    val blocksDone: Int = 0,
+    /** A phone knows this workout, so it's being saved there. */
+    val claimed: Boolean = false,
+    val finished: FinishedWorkout? = null,
 ) {
     val currentExercise: PlannedExercise? get() = plan.slot(currentSlotId)
     val isWorking: Boolean get() = currentSegment == SegmentType.ACTIVE
@@ -77,12 +111,28 @@ data class WearSessionState(
 
     /** What the next work block runs — the same rule the phone's live screen asks. */
     val upNext: NextUp?
-        get() = if (isWorking) plan.nextUp(currentSlotId, completedSets, deferred, roundOrder) else plan.upcoming(currentSlotId, completedSets, deferred, roundOrder)
+        get() = picked ?: if (isWorking) plan.nextUp(currentSlotId, completedSets, deferred, roundOrder) else plan.upcoming(currentSlotId, completedSets, deferred, roundOrder)
 
     /** The set a skip acts on: the one being worked, or the one coming up while resting. */
     val focus: NextUp? get() = if (isWorking) currentSlotId?.let { NextUp(it, setIndex) } else upNext
 
     val focusExercise: PlannedExercise? get() = plan.slot(focus?.slotId)
+
+    val isPaused: Boolean get() = running && status == SessionStatus.PAUSED
+    val isHold: Boolean get() = currentExercise?.measure == ExerciseMeasure.SECONDS
+
+    /** What this set aims for: last time's reps when known, else the plan's. */
+    fun targetFor(slot: PlannedExercise, set: Int): Int {
+        if (slot.measure == ExerciseMeasure.REPS) previousReps[slot.slotId]?.get(set)?.let { return it }
+        return slot.sets().getOrNull(set - 1)?.reps
+            ?: if (slot.measure == ExerciseMeasure.SECONDS) slot.targetSeconds else slot.targetReps
+    }
+
+    /** Sets settled and planned, for the ring and "Finish now?". */
+    val setsDone: Int get() = if (plan.isEmpty) blocksDone else plan.exercises.sumOf { (completedSets[it.slotId] ?: 0).coerceAtMost(plan.targetSetsFor(it.slotId)) }
+    val setsPlanned: Int get() = plan.exercises.sumOf { plan.targetSetsFor(it.slotId) }
+
+    companion object { const val DEFAULT_EFFORT = 8 }
 }
 
 /**
@@ -114,6 +164,7 @@ object WearSessionManager {
     private var appContext: Context? = null
     private var sender: PhoneSender? = null
     private var store: WearSessionStore? = null
+    private var haptics: WatchHaptics? = null
     private var accumulator: LiveCalorieAccumulator? = null
 
     private var collectJob: Job? = null
@@ -154,6 +205,7 @@ object WearSessionManager {
         appContext = app
         sender = PhoneSender(app)
         store = WearSessionStore(app)
+        haptics = WatchHaptics(app)
         // A workout the process died in the middle of is still on disk: carry on with it.
         scope.launch { resumeSaved(app) }
         scope.launch {
@@ -163,7 +215,7 @@ object WearSessionManager {
         scope.launch {
             while (true) {
                 val linked = sender?.hasPhone() == true
-                _state.update { it.copy(phoneLinked = linked) }
+                _state.update { it.copy(phoneLinked = linked, linkKnown = true) }
                 delay(LINK_POLL_MS)
             }
         }
@@ -190,8 +242,114 @@ object WearSessionManager {
 
     // ---- Local actions (user tapped the watch) — these broadcast to the phone ------------------
 
-    fun startLocal(type: ExerciseType, plan: WorkoutPlan = WorkoutPlan.EMPTY) =
-        scope.launch { beginSession(UUID.randomUUID().toString(), type, plan, broadcast = true) }
+    fun startLocal(plan: WorkoutPlan = WorkoutPlan.EMPTY) = scope.launch {
+        // The same rule the phone's setup screen uses.
+        val type = if (plan.exercises.any { it.isWeighted }) ExerciseType.STRENGTH else ExerciseType.CALISTHENICS
+        beginSession(UUID.randomUUID().toString(), type, plan, broadcast = true)
+    }
+
+    /** A light tick for a step of the bezel. */
+    fun tick() { haptics?.tick() }
+
+    /** Close the end-of-workout summary. */
+    fun dismissFinished() = _state.update { it.copy(finished = null) }
+
+    fun pauseLocal() = scope.launch {
+        if (!pause()) return@launch
+        send(ControlPayload(ControlCommand.PAUSE, System.currentTimeMillis(), DeviceOrigin.WATCH, sessionId = _state.value.sessionId))
+        sendState(force = true)
+    }
+
+    fun resumeLocal() = scope.launch {
+        if (!resume()) return@launch
+        send(ControlPayload(ControlCommand.RESUME, System.currentTimeMillis(), DeviceOrigin.WATCH, sessionId = _state.value.sessionId))
+        sendState(force = true)
+    }
+
+    private var pausedAtMs = 0L
+
+    private fun pause(): Boolean {
+        val cur = _state.value
+        if (!cur.running || cur.status != SessionStatus.ACTIVE) return false
+        cancelCountdown()
+        pausedAtMs = System.currentTimeMillis()
+        _state.update { it.copy(status = SessionStatus.PAUSED) }
+        persist()
+        haptics?.tick()
+        return true
+    }
+
+    private fun resume(): Boolean {
+        if (_state.value.status != SessionStatus.PAUSED) return false
+        val gap = if (pausedAtMs > 0) System.currentTimeMillis() - pausedAtMs else 0L
+        pausedAtMs = 0L
+        // Stopwatches carry on from where they stood instead of jumping by the length of the pause.
+        _state.update { it.copy(status = SessionStatus.ACTIVE, segmentStartMs = it.segmentStartMs + gap) }
+        persist()
+        haptics?.tick()
+        return true
+    }
+
+    /** "How hard?" for the set just finished: saved on the phone's record of it as an RPE. */
+    fun rate(effort: Int) = scope.launch {
+        val cur = _state.value
+        val set = cur.rating ?: return@launch
+        _state.update { it.copy(rating = null, lastEffort = effort) }
+        haptics?.tick()
+        send(
+            ControlPayload(
+                ControlCommand.RATE_SET, System.currentTimeMillis(), DeviceOrigin.WATCH,
+                sessionId = cur.sessionId, slotId = set.slotId, setIndex = set.setIndex, effort = effort,
+            ),
+        )
+    }
+
+    fun skipRating() = _state.update { it.copy(rating = null) }
+
+    /** Put the exercise in focus off until the others are done. */
+    fun deferLocal() = scope.launch {
+        val cur = _state.value
+        val slot = cur.focus?.slotId ?: return@launch
+        val now = System.currentTimeMillis()
+        abandonOpenSet(now)
+        _state.update { it.copy(deferred = it.deferred + slot, picked = null, rating = null) }
+        applyCurrentExerciseToAccumulator()
+        send(ControlPayload(ControlCommand.DEFER, now, DeviceOrigin.WATCH, sessionId = cur.sessionId, slotId = slot))
+        publish()
+        sendState(force = true)
+    }
+
+    /** Drop the exercise in focus from today. The saved workout keeps it. */
+    fun removeLocal() = scope.launch {
+        val cur = _state.value
+        val focus = cur.focus ?: return@launch
+        val now = System.currentTimeMillis()
+        abandonOpenSet(now)
+        _state.update {
+            val left = it.plan.copy(exercises = it.plan.exercises.filter { e -> e.slotId != focus.slotId })
+            it.copy(
+                plan = left, picked = null, rating = null, deferred = it.deferred - focus.slotId,
+                currentSlotId = it.currentSlotId.takeIf { id -> id != focus.slotId } ?: left.exercises.firstOrNull()?.slotId,
+            )
+        }
+        applyCurrentExerciseToAccumulator()
+        send(
+            ControlPayload(
+                ControlCommand.SKIP_SET, now, DeviceOrigin.WATCH,
+                sessionId = cur.sessionId, slotId = focus.slotId, setIndex = focus.setIndex, skipReason = SkipReason.REMOVED,
+            ),
+        )
+        publish()
+        sendState(force = true)
+    }
+
+    /** Turn an open set back into rest: it didn't happen, so nothing is banked for it. */
+    private fun abandonOpenSet(now: Long) {
+        cancelCountdown()
+        if (!_state.value.isWorking) return
+        accumulator?.startSegment(SegmentType.REST, now)
+        _state.update { it.copy(currentSegment = SegmentType.REST, currentReps = 0, repsTouched = false, segmentStartMs = now) }
+    }
 
     fun stopLocal() = scope.launch { endSession(broadcast = true) }
 
@@ -203,6 +361,7 @@ object WearSessionManager {
     fun toggleSegmentLocal() = scope.launch {
         val cur = _state.value
         when {
+            cur.isPaused -> Unit
             cur.countdownSeconds != null -> cancelCountdown()
             cur.isWorking -> changeSegment(SegmentType.REST, broadcast = true)
             else -> startCountdownToWork()
@@ -213,11 +372,13 @@ object WearSessionManager {
         countdownJob?.cancel()
         countdownJob = scope.launch {
             for (remaining in COUNTDOWN_SECONDS downTo 1) {
-                _state.update { it.copy(countdownSeconds = remaining) }
+                _state.update { it.copy(countdownSeconds = remaining, rating = null) }
+                haptics?.tick()
                 delay(1_000)
             }
             _state.update { it.copy(countdownSeconds = null) }
-            changeSegment(SegmentType.ACTIVE, broadcast = true)
+            haptics?.go()
+            changeSegment(SegmentType.ACTIVE, broadcast = true, target = _state.value.picked)
         }
     }
 
@@ -227,7 +388,17 @@ object WearSessionManager {
         _state.update { it.copy(countdownSeconds = null) }
     }
 
-    fun selectSlotLocal(slotId: String) = scope.launch { selectSlot(slotId, broadcast = true) }
+    /**
+     * Do [slotId] next. Mid-set, the open set is dropped rather than banked: the counter opens on a
+     * number nobody has performed yet.
+     */
+    fun pickLocal(slotId: String) = scope.launch {
+        abandonOpenSet(System.currentTimeMillis())
+        val set = (_state.value.completedSets[slotId] ?: 0) + 1
+        _state.update { it.copy(picked = NextUp(slotId, set), rating = null) }
+        selectSlot(slotId, broadcast = true)
+        haptics?.tick()
+    }
 
     /**
      * Skip the set in focus — what the watch's skip chip does. Resolved here at once so the watch moves
@@ -239,11 +410,11 @@ object WearSessionManager {
         if (!cur.running) return@launch
         val focus = cur.focus ?: return@launch
         val now = System.currentTimeMillis()
-        cancelCountdown()
-        if (cur.isWorking) accumulator?.startSegment(SegmentType.REST, now)
+        abandonOpenSet(now)
         _state.update {
             it.copy(
-                currentSegment = SegmentType.REST,
+                picked = null,
+                rating = null,
                 completedSets = it.completedSets + (focus.slotId to (it.completedSets[focus.slotId] ?: 0) + 1),
                 deferred = it.deferred - focus.slotId,
                 currentReps = 0,
@@ -263,11 +434,27 @@ object WearSessionManager {
 
     /** Bump the rep counter for the block in progress. Synced to the phone when the set closes. */
     fun adjustReps(delta: Int) = scope.launch {
-        val updated = (_state.value.currentReps + delta).coerceAtLeast(0)
+        val updated = (_state.value.currentReps + delta).coerceIn(0, 999)
+        haptics?.tick()
         accumulator?.setCurrentReps(updated)
-        _state.update { it.copy(currentReps = updated) }
+        _state.update { it.copy(currentReps = updated, repsTouched = true) }
         publish()
+        // The phone shows the same number once the turning stops.
+        repsJob?.cancel()
+        repsJob = scope.launch {
+            delay(REPS_QUIET_MS)
+            val cur = _state.value
+            if (!cur.running || !cur.isWorking) return@launch
+            send(
+                ControlPayload(
+                    ControlCommand.SYNC_REPS, System.currentTimeMillis(), DeviceOrigin.WATCH,
+                    sessionId = cur.sessionId, slotId = cur.currentSlotId, setIndex = cur.setIndex, reps = cur.currentReps,
+                ),
+            )
+        }
     }
+
+    private var repsJob: Job? = null
 
     // ---- Remote commands (phone drove this) — applied WITHOUT rebroadcast ---------------------
 
@@ -278,6 +465,7 @@ object WearSessionManager {
     fun applyControl(payload: ControlPayload) = scope.launch {
         Log.i("CalWear", "control ${payload.command} from ${payload.origin} session=${payload.sessionId}")
         markPhoneHeard()
+        if (payload.sessionId != null && payload.sessionId == _state.value.sessionId) _state.update { it.copy(claimed = true) }
         when (payload.command) {
             ControlCommand.PING -> announce()
             ControlCommand.HELLO -> Unit // Already handled by markPhoneHeard above.
@@ -288,6 +476,7 @@ object WearSessionManager {
                 broadcast = false,
                 // A rejoin (the phone's Reconnect) carries the workout's real start, so the clocks agree.
                 startMs = payload.sessionStartMs,
+                previousReps = payload.previousReps,
             )
             ControlCommand.STOP -> endSession(broadcast = false)
             // The phone already ran its own lead-in before sending these, so they apply at once. It
@@ -313,8 +502,19 @@ object WearSessionManager {
             // The phone answers its own skips with SYNC_PLAN progress; it doesn't forward these.
             ControlCommand.SKIP_SET, ControlCommand.DEFER -> Unit
             ControlCommand.REQUEST_HR -> resend(payload.sessionId, payload.sinceMs ?: 0L)
-            ControlCommand.PAUSE -> { _state.update { it.copy(status = SessionStatus.PAUSED) }; persist() }
-            ControlCommand.RESUME -> { _state.update { it.copy(status = SessionStatus.ACTIVE) }; persist() }
+            ControlCommand.PAUSE -> pause()
+            ControlCommand.RESUME -> resume()
+            ControlCommand.SYNC_REPS -> {
+                val cur = _state.value
+                if (cur.isWorking && cur.currentSlotId == payload.slotId && cur.setIndex == payload.setIndex) {
+                    repsJob?.cancel()
+                    accumulator?.setCurrentReps(payload.reps)
+                    _state.update { it.copy(currentReps = payload.reps, repsTouched = true) }
+                    publish()
+                }
+            }
+            // Watch → phone only.
+            ControlCommand.RATE_SET -> Unit
             // Handled by WearListenerService before it reaches the session — see there.
             ControlCommand.CHECK_UPDATE -> Unit
         }
@@ -326,6 +526,7 @@ object WearSessionManager {
      * is and which block it's in — so the two can't drift a set apart.
      */
     private fun adoptPlan(plan: WorkoutPlan, payload: ControlPayload) {
+        payload.previousReps?.let { last -> _state.update { it.copy(previousReps = last) } }
         val completed = payload.completed
         if (completed == null) {
             _state.update { it.copy(plan = plan, currentSlotId = it.currentSlotId ?: plan.exercises.firstOrNull()?.slotId) }
@@ -335,9 +536,13 @@ object WearSessionManager {
                 // A skipped set ends its block without banking it — switch, don't bank.
                 accumulator?.startSegment(segment, System.currentTimeMillis())
             }
+            val switched = segment != _state.value.currentSegment
             _state.update {
                 it.copy(
                     plan = plan,
+                    segmentStartMs = if (switched) System.currentTimeMillis() else it.segmentStartMs,
+                    // The phone's picture answers a skip or an edit; a pick that's gone from the plan goes too.
+                    picked = it.picked?.takeIf { p -> plan.slot(p.slotId) != null },
                     completedSets = completed,
                     deferred = payload.deferred.orEmpty().toSet(),
                     roundOrder = payload.roundOrder,
@@ -361,6 +566,7 @@ object WearSessionManager {
         plan: WorkoutPlan,
         broadcast: Boolean,
         startMs: Long? = null,
+        previousReps: Map<String, Map<Int, Int>>? = null,
     ) {
         val running = _state.value
         if (running.running) {
@@ -395,15 +601,34 @@ object WearSessionManager {
             currentReps = 0,
             setIndex = 1,
             startMs = startMs ?: now,
+            segmentStartMs = now,
+            previousReps = previousReps.orEmpty(),
+            // From the phone, it's theirs already; from here, once a phone has taken it.
+            claimed = !broadcast,
+            phoneLinked = running.phoneLinked,
+            linkKnown = running.linkKnown,
+            lastEffort = running.lastEffort,
+            lastBpm = running.lastBpm,
         )
         applyCurrentExerciseToAccumulator()
         persist()
 
-        if (broadcast) {
-            send(ControlPayload(ControlCommand.START, now, DeviceOrigin.WATCH, type, sessionId, plan))
-        }
+        if (broadcast) announceStart()
+        haptics?.go()
         startCollecting()
         startTicking()
+    }
+
+    /** Tell the phone about a workout started here. Tried again until it's heard, as long as no set is done. */
+    private suspend fun announceStart() {
+        val cur = _state.value
+        val heard = send(
+            ControlPayload(
+                ControlCommand.START, System.currentTimeMillis(), DeviceOrigin.WATCH, cur.exerciseType, cur.sessionId, cur.plan,
+                sessionStartMs = cur.startMs,
+            ),
+        )
+        if (heard) _state.update { it.copy(claimed = true) }
     }
 
     private suspend fun endSession(broadcast: Boolean) {
@@ -420,17 +645,30 @@ object WearSessionManager {
         lastEndedLog = synchronized(readingsLock) { sessionLog.toList() }
         lastEndedAtMs = now
 
+        val before = _state.value
+        val told = !broadcast ||
+            send(ControlPayload(ControlCommand.STOP, now, DeviceOrigin.WATCH, sessionId = before.sessionId))
+        val summary = accumulator?.snapshot(now) ?: SessionSummary.EMPTY
         _state.update {
             it.copy(
                 running = false,
                 status = SessionStatus.COMPLETED,
                 elapsedMs = now - it.startMs,
-                summary = accumulator?.snapshot(now) ?: SessionSummary.EMPTY,
+                summary = summary,
+                countdownSeconds = null,
+                rating = null,
+                picked = null,
+                finished = FinishedWorkout(
+                    name = before.plan.name,
+                    kcal = summary.totalKcal.toInt(),
+                    reps = before.repsLogged,
+                    avgBpm = summary.avgHr,
+                    durationMs = now - before.startMs,
+                    saved = before.claimed && told,
+                ),
             )
         }
-        if (broadcast) {
-            send(ControlPayload(ControlCommand.STOP, now, DeviceOrigin.WATCH, sessionId = _state.value.sessionId))
-        }
+        haptics?.done()
         sendState(force = true)
     }
 
@@ -460,6 +698,10 @@ object WearSessionManager {
 
         val finishedSlot = cur.currentSlotId
         val banked = cur.currentSegment == SegmentType.ACTIVE && finishedSlot != null
+        val finishedExercise = cur.plan.slot(finishedSlot)
+        // Asked only for a set finished here, and only where it means something: not a warm-up, not a stretch.
+        val askEffort = banked && broadcast && finishedExercise != null && cur.currentReps > 0 &&
+            cur.plan.phaseOf(finishedExercise) == SlotPhase.MAIN && !finishedExercise.isWarmup(cur.setIndex)
         val completed = if (banked) {
             cur.completedSets + (finishedSlot!! to (cur.completedSets[finishedSlot] ?: 0) + 1)
         } else {
@@ -480,6 +722,7 @@ object WearSessionManager {
         // Match the phone: a work block opens on the plan's target rather than zero, so "did the
         // target" needs no taps and both wrists show the same number.
         val openingReps = if (type == SegmentType.ACTIVE) defaultRepsFor(cur.plan.slot(slotId), setIndex) else 0
+        val counted = if (banked && cur.plan.countsReps(finishedSlot)) cur.currentReps else 0
         _state.update {
             it.copy(
                 currentSegment = type,
@@ -488,8 +731,18 @@ object WearSessionManager {
                 currentSlotId = slotId,
                 setIndex = setIndex,
                 currentReps = openingReps,
+                repsTouched = false,
+                segmentStartMs = now,
+                picked = if (type == SegmentType.ACTIVE) null else it.picked,
+                rating = if (askEffort) NextUp(finishedSlot!!, cur.setIndex) else null,
+                // Work: a new peak to find. Rest: hold on to the one just reached.
+                peakBpm = if (type == SegmentType.ACTIVE) it.lastBpm else it.peakBpm,
+                repsLogged = it.repsLogged + counted,
+                blocksDone = it.blocksDone + if (cur.currentSegment == SegmentType.ACTIVE) 1 else 0,
             )
         }
+        holdTargetTold = false
+        if (cur.currentSegment == SegmentType.ACTIVE && broadcast) haptics?.tick()
         applyCurrentExerciseToAccumulator()
 
         if (broadcast) {
@@ -513,6 +766,7 @@ object WearSessionManager {
                 currentSlotId = slotId,
                 setIndex = (it.completedSets[slotId] ?: 0) + 1,
                 currentReps = 0,
+                rating = null,
             )
         }
         applyCurrentExerciseToAccumulator()
@@ -536,8 +790,25 @@ object WearSessionManager {
      */
     private fun defaultRepsFor(slot: PlannedExercise?, setIndex: Int): Int {
         slot ?: return 0
-        slot.sets().getOrNull(setIndex - 1)?.let { return it.reps }
-        return if (slot.measure == ExerciseMeasure.SECONDS) slot.targetSeconds else slot.targetReps
+        // A hold counts up from zero; it used to be logged at its target however long it was held.
+        if (slot.measure == ExerciseMeasure.SECONDS) return 0
+        return _state.value.targetFor(slot, setIndex)
+    }
+
+    private var holdTargetTold = false
+
+    /** A hold's count is the seconds since it began; buzz twice at the target so you needn't look. */
+    private fun countHold(now: Long) {
+        val cur = _state.value
+        val slot = cur.currentExercise ?: return
+        if (!cur.isWorking || !cur.isHold) return
+        val held = ((now - cur.segmentStartMs) / 1000).toInt().coerceAtLeast(0)
+        accumulator?.setCurrentReps(held)
+        _state.update { it.copy(currentReps = held) }
+        if (!holdTargetTold && held >= cur.targetFor(slot, cur.setIndex)) {
+            holdTargetTold = true
+            haptics?.target()
+        }
     }
 
     /** Push the current exercise's physical profile into the accumulator so scoring reflects it. */
@@ -571,6 +842,15 @@ object WearSessionManager {
                 completedSets = st.completedSets,
                 deferred = st.deferred,
                 roundOrder = st.roundOrder,
+                segmentStartMs = st.segmentStartMs,
+                previousReps = st.previousReps,
+                picked = st.picked?.let { it.slotId to it.setIndex },
+                repsLogged = st.repsLogged,
+                peakBpm = st.peakBpm,
+                currentReps = st.currentReps,
+                repsTouched = st.repsTouched,
+                blocksDone = st.blocksDone,
+                claimed = st.claimed,
                 savedAtMs = System.currentTimeMillis(),
             ),
         )
@@ -611,7 +891,18 @@ object WearSessionManager {
             deferred = saved.deferred,
             roundOrder = saved.roundOrder,
             startMs = saved.startMs,
+            segmentStartMs = saved.segmentStartMs.takeIf { it > 0 } ?: now,
+            previousReps = saved.previousReps,
+            picked = saved.picked?.let { (slot, set) -> NextUp(slot, set) },
+            repsLogged = saved.repsLogged,
+            peakBpm = saved.peakBpm,
+            currentReps = saved.currentReps,
+            repsTouched = saved.repsTouched,
+            blocksDone = saved.blocksDone,
+            claimed = saved.claimed,
         )
+        // Paused when it died: the pause goes on from the last time it was written down.
+        if (saved.status == SessionStatus.PAUSED) pausedAtMs = saved.savedAtMs
         applyCurrentExerciseToAccumulator()
         WearSessionService.start(context)
         startCollecting()
@@ -634,7 +925,7 @@ object WearSessionManager {
                         sessionLog.mergeReadings(listOf(sample))
                         pendingSamples += sample
                     }
-                    _state.update { it.copy(lastBpm = sample.bpm) }
+                    _state.update { it.copy(lastBpm = sample.bpm, peakBpm = if (it.isWorking) maxOf(it.peakBpm, sample.bpm) else it.peakBpm) }
                     flushHr(force = false)
                 }
             }
@@ -650,7 +941,9 @@ object WearSessionManager {
                 if (_state.value.status != SessionStatus.ACTIVE) continue
                 val now = System.currentTimeMillis()
                 accumulator?.advanceTo(now)
+                countHold(now)
                 publish()
+                if (!_state.value.claimed && _state.value.blocksDone == 0 && _state.value.phoneLinked) announceStart()
                 flushHr(force = false)
                 sendState(force = false)
             }
@@ -736,6 +1029,7 @@ object WearSessionManager {
             exerciseName = st.currentExercise?.name,
             currentReps = st.currentReps,
             setIndex = st.setIndex,
+            unclaimed = !st.claimed,
         )
         sender?.send(
             WearSync.PATH_SESSION_STATE,
@@ -743,14 +1037,17 @@ object WearSessionManager {
         )
     }
 
-    private suspend fun send(payload: ControlPayload) {
+    /** Whether it reached a phone. */
+    private suspend fun send(payload: ControlPayload): Boolean =
         sender?.send(
             WearSync.PATH_CONTROL,
             WearJson.encodeToString(ControlPayload.serializer(), payload).toByteArray(),
-        )
-    }
+        ) == true
 
     private const val TICK_MS = 1_000L
+
+    /** How long the rep counter must sit still before its number goes to the phone. */
+    private const val REPS_QUIET_MS = 350L
 
     /** A saved workout older than this when the app comes back isn't resumed — it ended without us. */
     private const val RESUME_WINDOW_MS = 3 * 60 * 60_000L

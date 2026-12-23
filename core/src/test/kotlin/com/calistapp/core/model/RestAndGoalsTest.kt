@@ -42,9 +42,10 @@ class RestAndGoalsTest {
     fun `goals default to something usable and validate their ranges`() {
         assertTrue(TrainingGoals().isValid)
         assertFalse(TrainingGoals(weeklyKcal = 0).isValid)
-        assertFalse(TrainingGoals(weeklySessions = 0).isValid)
-        assertFalse(TrainingGoals(weeklySessions = 20).isValid)
-        assertTrue(TrainingGoals(weeklyKcal = 100, weeklySessions = 1).isValid)
+        assertFalse(TrainingGoals(trainingDays = 0).isValid)
+        assertFalse(TrainingGoals(trainingDays = 8).isValid)
+        assertTrue(TrainingGoals(weeklyKcal = 100, trainingDays = 1).isValid)
+        assertTrue(TrainingGoals(trainingDays = null).isValid)
     }
 
     @Test

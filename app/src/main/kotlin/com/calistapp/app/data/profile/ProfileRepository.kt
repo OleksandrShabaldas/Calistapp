@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.calistapp.core.model.Sex
@@ -37,7 +38,8 @@ class ProfileRepository @Inject constructor(
         val vo2Max = doublePreferencesKey("vo2max")
         val onboarded = booleanPreferencesKey("onboarded")
         val weeklyKcal = intPreferencesKey("goal_weekly_kcal")
-        val weeklySessions = intPreferencesKey("goal_weekly_sessions")
+        val trainingDays = intPreferencesKey("goal_training_days")
+        val trainingDaysSetAt = longPreferencesKey("goal_training_days_set_at")
         val dailyStepGoal = intPreferencesKey("goal_daily_steps")
         val reduceGoal = booleanPreferencesKey("goal_reduce_after_active_day")
     }
@@ -61,16 +63,34 @@ class ProfileRepository @Inject constructor(
     val goals: Flow<TrainingGoals> = context.dataStore.data.map { p ->
         TrainingGoals(
             weeklyKcal = p[Keys.weeklyKcal] ?: TrainingGoals.DEFAULT_WEEKLY_KCAL,
-            weeklySessions = p[Keys.weeklySessions] ?: TrainingGoals.DEFAULT_WEEKLY_SESSIONS,
+            trainingDays = p[Keys.trainingDays],
             dailyStepGoal = p[Keys.dailyStepGoal] ?: TrainingGoals.DEFAULT_DAILY_STEP_GOAL,
             reduceGoalAfterActiveDay = p[Keys.reduceGoal] ?: false,
         )
     }
 
+    /** When [TrainingGoals.trainingDays] was last answered, so the coach doesn't ask again too soon. */
+    val trainingDaysSetAtMs: Flow<Long?> = context.dataStore.data.map { it[Keys.trainingDaysSetAt] }
+
+    suspend fun saveTrainingDays(days: Int) {
+        context.dataStore.edit { p ->
+            p[Keys.trainingDays] = days
+            p[Keys.trainingDaysSetAt] = System.currentTimeMillis()
+        }
+    }
+
+    /** "Go by my history": no number, but answered, so the question rests for a while. */
+    suspend fun skipTrainingDays() {
+        context.dataStore.edit { p -> p[Keys.trainingDaysSetAt] = System.currentTimeMillis() }
+    }
+
     suspend fun saveGoals(goals: TrainingGoals) {
         context.dataStore.edit { p ->
             p[Keys.weeklyKcal] = goals.weeklyKcal
-            p[Keys.weeklySessions] = goals.weeklySessions
+            if (goals.trainingDays != p[Keys.trainingDays]) {
+                goals.trainingDays?.let { p[Keys.trainingDays] = it } ?: p.remove(Keys.trainingDays)
+                p[Keys.trainingDaysSetAt] = System.currentTimeMillis()
+            }
             p[Keys.dailyStepGoal] = goals.dailyStepGoal
             p[Keys.reduceGoal] = goals.reduceGoalAfterActiveDay
         }

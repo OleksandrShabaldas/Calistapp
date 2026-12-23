@@ -8,6 +8,7 @@ import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
 import com.calistapp.app.data.device.BandHeartRateManager
 import com.calistapp.app.data.insights.MedalsRepository
+import com.calistapp.app.data.sync.WatchLibrarySync
 import com.calistapp.app.sync.StepPullWorker
 import com.calistapp.app.ui.exercises.VideoFrameFetcher
 import com.calistapp.app.ui.exercises.VideoThumbUrlMapper
@@ -19,6 +20,7 @@ class CalistApplication : Application(), ImageLoaderFactory {
 
     @Inject lateinit var bandHeartRate: BandHeartRateManager
     @Inject lateinit var medals: MedalsRepository
+    @Inject lateinit var watchLibrary: WatchLibrarySync
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +32,8 @@ class CalistApplication : Application(), ImageLoaderFactory {
         runCatching { StepPullWorker.schedulePeriodic(this) }
         // The first run marks medals already in the history as seen, before any new one can be earned.
         medals.start()
+        // Saved workouts, the week's plan and today's result for the watch's home screen.
+        watchLibrary.start()
     }
 
     // A GIF-capable image loader so exercise demos animate (static images work too), plus a mapper +

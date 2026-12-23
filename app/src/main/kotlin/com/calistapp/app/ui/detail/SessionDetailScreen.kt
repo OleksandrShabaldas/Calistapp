@@ -113,6 +113,7 @@ fun SessionDetailScreen(
 ) {
     val session by viewModel.session.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
+    val coachDays by viewModel.coachDays.collectAsStateWithLifecycle()
     val audit by viewModel.audit.collectAsStateWithLifecycle()
     val records by viewModel.records.collectAsStateWithLifecycle()
     val pbDetails by viewModel.pbDetails.collectAsStateWithLifecycle()
@@ -334,7 +335,9 @@ fun SessionDetailScreen(
             loading = aiState is AiUiState.Loading,
             onClick = {
                 showAiSheet = true
-                if (current.aiInsight == null && aiState !is AiUiState.Loading) viewModel.generateInsight()
+                // With the days question still open the sheet asks first, so the one request it spends
+                // already knows the answer.
+                if (current.aiInsight == null && aiState !is AiUiState.Loading && !coachDays.ask) viewModel.generateInsight()
             },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
@@ -379,6 +382,9 @@ fun SessionDetailScreen(
             aiState = aiState,
             generatedAtMs = current.aiInsightAtMs,
             onRegenerate = { viewModel.generateInsight() },
+            days = coachDays,
+            onDays = viewModel::setTrainingDays,
+            onSkipDays = viewModel::skipTrainingDays,
             onDismiss = { showAiSheet = false },
         )
     }

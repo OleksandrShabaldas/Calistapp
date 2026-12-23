@@ -138,4 +138,45 @@ class CoachPromptTest {
         // A bilateral movement gets no such note.
         assertFalse(prompt.contains("Push-Up: planned 1 × 12 (PER-SIDE"))
     }
+
+    /** One session a week for six weeks: the athlete who was told to "aim for 3 structured sessions". */
+    private fun onceAWeekPrompt(trainingDays: Int?): String {
+        val history = (0..5).map { perf(if (it == 0) "cur" else "w$it", now - 60_000 - it * 7 * day, 6, 5.0) }
+        val session = WorkoutSession(
+            id = "cur", exerciseType = ExerciseType.STRENGTH, startMs = history.first().startMs, endMs = now,
+            plan = plan(5.0), setLogs = history.first().setLogs,
+        )
+        return buildCoachPrompt(session, SessionSummary.EMPTY, UserProfile(), history, now, trainingDays)
+    }
+
+    @Test
+    fun `someone training once a week gets a one-session plan, not an ideal week`() {
+        val prompt = onceAWeekPrompt(trainingDays = null)
+        assertTrue(prompt.contains("about once a week"))
+        assertTrue(prompt.contains("HARD LIMIT: plan for at most ONE training day a week"))
+        assertTrue(prompt.contains("The whole plan must fit ONE training day a week."))
+        assertTrue(prompt.contains("Don't call it a problem"))
+        // The instruction that invited the textbook answer is gone.
+        assertFalse(prompt.contains("across the coming week"))
+    }
+
+    @Test
+    fun `the athlete's own answer sets the limit`() {
+        val two = onceAWeekPrompt(trainingDays = 2)
+        assertTrue(two.contains("They said 2 days a week is what fits their life"))
+        assertTrue(two.contains("at most 2 training days a week"))
+        assertTrue(onceAWeekPrompt(trainingDays = 4).contains("They said 4 or more days a week"))
+    }
+
+    @Test
+    fun `without enough history no number of days is prescribed`() {
+        val only = perf("cur", now - 60_000, 6, 5.0)
+        val session = WorkoutSession(id = "cur", exerciseType = ExerciseType.STRENGTH, startMs = only.startMs, endMs = now, plan = plan(5.0), setLogs = only.setLogs)
+        val prompt = buildCoachPrompt(session, SessionSummary.EMPTY, UserProfile(), listOf(only), now)
+        assertTrue(prompt.contains("There isn't enough history yet"))
+        assertFalse(prompt.contains("HARD LIMIT"))
+    }
+
+    @Test
+    fun `the coach is asked for everyday words`() = assertTrue(onceAWeekPrompt(null).contains("PLAIN WORDS"))
 }

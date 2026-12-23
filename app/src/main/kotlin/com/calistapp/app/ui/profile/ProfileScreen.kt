@@ -828,13 +828,14 @@ private fun GoalsSection(goals: TrainingGoals?, onSave: (TrainingGoals) -> Unit)
     if (goals == null) return
 
     var kcal by rememberSaveable(goals) { mutableStateOf(goals.weeklyKcal.toString()) }
-    var sessions by rememberSaveable(goals) { mutableStateOf(goals.weeklySessions.toString()) }
+    var sessions by rememberSaveable(goals) { mutableStateOf(goals.trainingDays?.toString().orEmpty()) }
     var steps by rememberSaveable(goals) { mutableStateOf(goals.dailyStepGoal.toString()) }
     var reduceGoal by rememberSaveable(goals) { mutableStateOf(goals.reduceGoalAfterActiveDay) }
 
     val edited = TrainingGoals(
         weeklyKcal = kcal.toIntOrNull() ?: -1,
-        weeklySessions = sessions.toIntOrNull() ?: -1,
+        // Blank is a real answer here: the coach then goes by your history.
+        trainingDays = if (sessions.isBlank()) null else sessions.toIntOrNull() ?: -1,
         dailyStepGoal = steps.toIntOrNull() ?: -1,
         reduceGoalAfterActiveDay = reduceGoal,
     )
@@ -843,8 +844,9 @@ private fun GoalsSection(goals: TrainingGoals?, onSave: (TrainingGoals) -> Unit)
     SectionCard(
         title = "Goals",
         help = "The daily step goal drives your streak: the app turns it into a calorie goal and counts " +
-            "walking and workouts against it, so a training day needs fewer steps. The weekly goals " +
-            "feed the stats screen. A calendar week, Monday to Sunday.",
+            "walking and workouts against it, so a training day needs fewer steps. The AI coach never " +
+            "plans more training days than you enter; leave it empty and it goes by how often you " +
+            "really train. A calendar week, Monday to Sunday.",
     ) {
         NumberField(
             label = "Steps per day",
@@ -870,9 +872,9 @@ private fun GoalsSection(goals: TrainingGoals?, onSave: (TrainingGoals) -> Unit)
             error = "Enter 100–20,000".takeIf { edited.weeklyKcal !in TrainingGoals.WEEKLY_KCAL_RANGE },
         ) { kcal = it }
         NumberField(
-            label = "Sessions per week",
+            label = "Days a week you can train (optional)",
             value = sessions,
-            error = "Enter 1–14".takeIf { edited.weeklySessions !in TrainingGoals.WEEKLY_SESSIONS_RANGE },
+            error = "Enter 1–7, or leave it empty".takeIf { edited.trainingDays != null && edited.trainingDays !in TrainingGoals.TRAINING_DAYS_RANGE },
         ) { sessions = it }
         Button(
             onClick = { onSave(edited) },

@@ -32,6 +32,17 @@ data class SavedWatchSession(
     val completedSets: Map<String, Int> = emptyMap(),
     val deferred: Set<String> = emptySet(),
     val roundOrder: RoundOrder? = null,
+    val segmentStartMs: Long = 0,
+    val previousReps: Map<String, Map<Int, Int>> = emptyMap(),
+    /** Slot and set chosen from the exercise list, not started yet. */
+    val picked: Pair<String, Int>? = null,
+    val repsLogged: Int = 0,
+    val peakBpm: Int = 0,
+    /** The set in progress: its counter, and whether it was changed by hand. */
+    val currentReps: Int = 0,
+    val repsTouched: Boolean = false,
+    val blocksDone: Int = 0,
+    val claimed: Boolean = true,
     val savedAtMs: Long,
 )
 

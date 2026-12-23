@@ -31,12 +31,14 @@ import com.calistapp.core.progress.lastSessionDeltas
 import com.calistapp.core.progress.personalRecords
 import com.calistapp.core.progress.phaseSummary
 import com.calistapp.core.progress.sessionTimeline
+import com.calistapp.core.progress.trainingRhythm
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -63,13 +65,25 @@ private fun chartLabel(kind: RecordKind): String = when (kind) {
     RecordKind.VOLUME -> "volume"
 }
 
+/** The coach's planning limit as the sheet shows it. */
+data class CoachDays(
+    /** Days a week the athlete chose, or null while the coach goes by their history. */
+    val chosen: Int? = null,
+    /** How often they really train ("about once a week"), once there's enough history to say. */
+    val rhythm: String? = null,
+    /** Put the question up front: never answered, or real weeks have moved away from the answer. */
+    val ask: Boolean = false,
+)
+
+private const val ASK_AGAIN_MS = 28L * 24 * 60 * 60 * 1000
+
 @HiltViewModel
 class SessionDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val sessionRepository: SessionRepository,
     private val insightsRepository: InsightsRepository,
     private val engine: CalorieEngine,
-    profileRepository: ProfileRepository,
+    private val profileRepository: ProfileRepository,
 ) : ViewModel() {
 
     private val sessionId: String = checkNotNull(savedStateHandle["sessionId"])
@@ -173,13 +187,46 @@ class SessionDetailViewModel @Inject constructor(
     private val _aiState = MutableStateFlow<AiUiState>(AiUiState.Idle)
     val aiState: StateFlow<AiUiState> = _aiState.asStateFlow()
 
+    /** What the coach plans around, and whether it should (still) be asking — see [CoachDays]. */
+    val coachDays: StateFlow<CoachDays> = combine(
+        profileRepository.goals, profileRepository.trainingDaysSetAtMs, performed,
+    ) { goals, setAt, history ->
+        val now = System.currentTimeMillis()
+        val rhythm = trainingRhythm(history, now)?.takeIf { it.isKnown }
+        val chosen = goals.trainingDays
+        // Asked until answered (a skip counts), then only when real weeks have clearly moved, and never
+        // within a month of the last answer.
+        val rested = now - (setAt ?: 0L) > ASK_AGAIN_MS
+        val ask = rested && (chosen == null || rhythm?.disagreesWith(chosen) == true)
+        CoachDays(chosen = chosen, rhythm = rhythm?.phrase, ask = ask)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CoachDays())
+
+    /** The athlete's answer to "how many days fit your life?" — saved, then the plan is written to it. */
+    fun setTrainingDays(days: Int) {
+        if (_aiState.value is AiUiState.Loading) return
+        viewModelScope.launch {
+            profileRepository.saveTrainingDays(days)
+            generateInsight()
+        }
+    }
+
+    /** "Go by my history" — no number; the coach reads the rhythm instead. */
+    fun skipTrainingDays() {
+        if (_aiState.value is AiUiState.Loading) return
+        viewModelScope.launch {
+            profileRepository.skipTrainingDays()
+            if (session.value?.aiInsight == null) generateInsight()
+        }
+    }
+
     fun generateInsight() {
         val current = session.value ?: return
         val summary = current.summary ?: return
         if (_aiState.value is AiUiState.Loading) return
         _aiState.value = AiUiState.Loading
         viewModelScope.launch {
-            when (val result = insightsRepository.analyzeSession(current, summary, profile.value, performed.value)) {
+            val days = profileRepository.goals.first().trainingDays
+            when (val result = insightsRepository.analyzeSession(current, summary, profile.value, performed.value, days)) {
                 is AiResult.Success -> {
                     sessionRepository.updateInsight(sessionId, result.text)
                     _aiState.value = AiUiState.Idle

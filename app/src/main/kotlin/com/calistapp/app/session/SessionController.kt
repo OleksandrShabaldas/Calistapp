@@ -220,6 +220,7 @@ class SessionController @Inject constructor(
                     sessionId = cur.id,
                     plan = cur.plan,
                     sessionStartMs = cur.startMs,
+                    previousReps = _previousReps.value,
                 ),
             )
             syncProgress()
@@ -287,6 +288,8 @@ class SessionController @Inject constructor(
             return
         }
         val running = state.status == SessionStatus.ACTIVE || state.status == SessionStatus.PAUSED
+        // Started on the watch while this phone was away: real, just never heard of here.
+        if (state.unclaimed) return
         if (!running || now - state.startMs < GHOST_GRACE_MS || now - lastGhostStopMs < GHOST_GRACE_MS) return
         lastGhostStopMs = now
         scope.launch {
@@ -352,6 +355,29 @@ class SessionController @Inject constructor(
             _live.update { it?.copy(currentReps = updated) }
         }
         refresh()
+        sendRepsSoon()
+    }
+
+    private var repsJob: Job? = null
+
+    /**
+     * Tell the watch the counter was changed by hand, once the tapping stops. A hold counts itself on both
+     * devices, so there is nothing to send for one.
+     */
+    private fun sendRepsSoon() {
+        val cur = _live.value ?: return
+        if (!cur.isWorking || cur.currentExercise?.measure == ExerciseMeasure.SECONDS) return
+        repsJob?.cancel()
+        repsJob = scope.launch {
+            delay(REPS_QUIET_MS)
+            val now = _live.value?.takeIf { it.isWorking } ?: return@launch
+            watch.send(
+                ControlPayload(
+                    ControlCommand.SYNC_REPS, System.currentTimeMillis(), DeviceOrigin.PHONE,
+                    sessionId = now.id, slotId = now.currentSlotId, setIndex = now.setIndex, reps = now.currentReps,
+                ),
+            )
+        }
     }
 
     /**
@@ -837,14 +863,33 @@ class SessionController @Inject constructor(
     }
 
     fun pause() = scope.launch {
-        _live.update { it?.copy(status = SessionStatus.PAUSED) }
+        applyPause()
         broadcast(ControlCommand.PAUSE)
-        checkpoint(force = true)
     }
 
     fun resume() = scope.launch {
-        _live.update { it?.copy(status = SessionStatus.ACTIVE) }
+        applyResume()
         broadcast(ControlCommand.RESUME)
+    }
+
+    private var pausedAtMs = 0L
+
+    private suspend fun applyPause() {
+        if (_live.value?.status != SessionStatus.ACTIVE) return
+        // Pausing during the lead-in means "not yet": the set must not start behind the pause screen.
+        cancelCountdown()
+        pausedAtMs = System.currentTimeMillis()
+        _live.update { it?.copy(status = SessionStatus.PAUSED) }
+        checkpoint(force = true)
+    }
+
+    private suspend fun applyResume() {
+        if (_live.value?.status != SessionStatus.PAUSED) return
+        val gap = if (pausedAtMs > 0) System.currentTimeMillis() - pausedAtMs else 0L
+        pausedAtMs = 0L
+        // The rest stopwatch and a hold carry on from where they stood; they used to jump by the pause,
+        // which could finish a guided hold the moment you came back.
+        _live.update { it?.copy(status = SessionStatus.ACTIVE, segmentStartMs = it.segmentStartMs + gap) }
         checkpoint(force = true)
     }
 
@@ -874,13 +919,46 @@ class SessionController @Inject constructor(
                 type = payload.exerciseType ?: ExerciseType.CALISTHENICS,
                 plan = payload.plan ?: _live.value?.plan ?: WorkoutPlan.EMPTY,
                 broadcast = false,
-            )
+            ).also {
+                payload.plan?.sourceWorkoutId?.let { savedWorkouts.markUsed(it) }
+                // The watch can't look up last time's reps; without them it opened every set on the target.
+                if (_previousReps.value.isNotEmpty()) {
+                    watch.send(
+                        ControlPayload(
+                            ControlCommand.SYNC_PLAN, System.currentTimeMillis(), DeviceOrigin.PHONE,
+                            sessionId = _live.value?.id, plan = _live.value?.plan, previousReps = _previousReps.value,
+                        ),
+                    )
+                }
+            }
             ControlCommand.STOP -> _live.value?.let { finishSession(it, persist = true) }
             // The watch names the set it started; follow it rather than re-deriving, so the two can't
             // pick different exercises even if one is a step behind on a skip.
             ControlCommand.SET_ACTIVE -> changeSegment(SegmentType.ACTIVE, broadcast = false, target = payload.target())
             ControlCommand.SET_REST -> changeSegment(SegmentType.REST, broadcast = false)
-            ControlCommand.SET_EXERCISE -> payload.slotId?.let { selectSlotInternal(it, broadcast = false) }
+            // Picked on the wrist mid-set: the set that was open didn't happen, so it isn't banked with
+            // the counter's opening number (a switch here closes the block with whatever it shows).
+            ControlCommand.SET_EXERCISE -> payload.slotId?.let { slot ->
+                mutex.withLock { abandonOpenSet(System.currentTimeMillis()) }
+                selectSlotInternal(slot, broadcast = false)
+            }
+            ControlCommand.SYNC_REPS -> {
+                mutex.withLock {
+                    val cur = _live.value
+                    if (cur != null && cur.isWorking && cur.currentSlotId == payload.slotId && cur.setIndex == payload.setIndex) {
+                        accumulator?.setCurrentReps(payload.reps)
+                        _live.update { it?.copy(currentReps = payload.reps) }
+                    }
+                }
+                refresh()
+            }
+            ControlCommand.RATE_SET -> {
+                val slot = payload.slotId
+                val effort = payload.effort
+                if (slot != null && effort != null) {
+                    editSetLog(slot, payload.setIndex) { it.copy(effortScale = EffortScale.RPE, effortValue = effort.toDouble()) }
+                }
+            }
             ControlCommand.LOG_SET -> {
                 mutex.withLock {
                     accumulator?.setCurrentReps(payload.reps)
@@ -901,8 +979,8 @@ class SessionController @Inject constructor(
                 }
             }
             ControlCommand.DEFER -> payload.slotId?.let { applyDefer(it) }
-            ControlCommand.PAUSE -> _live.update { it?.copy(status = SessionStatus.PAUSED) }
-            ControlCommand.RESUME -> _live.update { it?.copy(status = SessionStatus.ACTIVE) }
+            ControlCommand.PAUSE -> applyPause()
+            ControlCommand.RESUME -> applyResume()
             // Liveness handshake — owned by WatchConnectionMonitor, nothing to do to the session.
             ControlCommand.PING, ControlCommand.HELLO -> Unit
             // Phone→watch only; the phone updates itself from the settings screen.
@@ -1139,6 +1217,7 @@ class SessionController @Inject constructor(
                     exerciseType = type,
                     sessionId = sessionId,
                     plan = plan,
+                    previousReps = _previousReps.value,
                 ),
             )
             // Raise the watch UI too. The message above already starts tracking; this is what makes
@@ -1657,6 +1736,9 @@ class SessionController @Inject constructor(
 
         /** …and not after this many misses in a row (Reconnect still works by hand). */
         const val AUTO_REJOIN_MAX_FAILURES = 3
+
+        /** How long the rep counter must sit still before its number goes to the watch. */
+        const val REPS_QUIET_MS = 350L
 
         /** A watch workout younger than this may just not have reached the phone yet — never a ghost. */
         const val GHOST_GRACE_MS = 30_000L

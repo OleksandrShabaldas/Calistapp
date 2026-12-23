@@ -3,10 +3,12 @@ package com.calistapp.wear.session
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.calistapp.core.model.ExerciseType
 import com.calistapp.core.model.UserProfile
+import com.calistapp.core.model.WorkoutPlan
+import com.calistapp.core.sync.WatchLibrary
 import com.calistapp.core.sync.WearJson
 import com.calistapp.core.sync.WearSync
+import com.calistapp.wear.sync.WearLibraryHolder
 import com.calistapp.wear.sync.WearProfileHolder
 import com.calistapp.wear.update.WearUpdateHolder
 import com.calistapp.updater.UpdateState
@@ -53,6 +55,7 @@ class WearSessionViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 val items = Wearable.getDataClient(getApplication()).dataItems.await()
                 items.forEach { item ->
+                    if (item.uri.path == WearSync.PATH_LIBRARY) item.data?.let(WearLibraryHolder::update)
                     if (item.uri.path == WearSync.PATH_PROFILE) {
                         item.data?.let {
                             WearProfileHolder.update(WearJson.decodeFromString(UserProfile.serializer(), String(it)))
@@ -64,9 +67,11 @@ class WearSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun start(type: ExerciseType) {
+    val library: StateFlow<WatchLibrary?> = WearLibraryHolder.library
+
+    fun start(plan: WorkoutPlan = WorkoutPlan.EMPTY) {
         WearSessionService.start(getApplication())
-        WearSessionManager.startLocal(type)
+        WearSessionManager.startLocal(plan)
     }
 
     fun stop() {
@@ -77,6 +82,15 @@ class WearSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleSegment() = WearSessionManager.toggleSegmentLocal()
     fun adjustReps(delta: Int) = WearSessionManager.adjustReps(delta)
     fun skip() = WearSessionManager.skipLocal()
+    fun later() = WearSessionManager.deferLocal()
+    fun remove() = WearSessionManager.removeLocal()
+    fun pick(slotId: String) = WearSessionManager.pickLocal(slotId)
+    fun pause() = WearSessionManager.pauseLocal()
+    fun resume() = WearSessionManager.resumeLocal()
+    fun tick() = WearSessionManager.tick()
+    fun rate(effort: Int) = WearSessionManager.rate(effort)
+    fun skipRating() = WearSessionManager.skipRating()
+    fun closeSummary() = WearSessionManager.dismissFinished()
     fun reconnect() = WearSessionManager.reconnectPhone()
 
     fun checkForUpdate() = WearUpdateHolder.checkAndDownload()

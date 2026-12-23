@@ -16,8 +16,10 @@ import com.calistapp.core.model.withSessionTiming
 import com.calistapp.core.model.workingKcal
 import com.calistapp.core.progress.ExerciseProgress
 import com.calistapp.core.progress.PerformedSession
+import com.calistapp.core.progress.TrainingRhythm
 import com.calistapp.core.progress.phaseSummary
 import com.calistapp.core.progress.summarizeProgress
+import com.calistapp.core.progress.trainingRhythm
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -43,8 +45,10 @@ class InsightsRepository @Inject constructor(
         summary: SessionSummary,
         profile: UserProfile,
         history: List<PerformedSession>,
+        /** Days a week the athlete said fit their life; null goes by how often they really train. */
+        trainingDays: Int? = null,
     ): AiResult = gemini.generate(
-        buildCoachPrompt(session, summary, profile, history, System.currentTimeMillis()),
+        buildCoachPrompt(session, summary, profile, history, System.currentTimeMillis(), trainingDays),
         AiModelTier.THINKING,
     )
 }
@@ -59,6 +63,7 @@ internal fun buildCoachPrompt(
     p: UserProfile,
     history: List<PerformedSession>,
     now: Long,
+    trainingDays: Int? = null,
 ): String = buildString {
         val s = summary.withSessionTiming(session.segments, session.endMs, session.plan)
         val progress = summarizeProgress(history, now, profile = p)
@@ -191,6 +196,8 @@ internal fun buildCoachPrompt(
         }
         appendLine()
 
+        val weekPlan = appendPlanningLimit(trainingRhythm(history, now), trainingDays)
+
         appendLine("WRITE YOUR ANALYSIS")
         appendLine(
             "Around 400–500 words. Use short section headers, and bullets where they help readability. " +
@@ -198,11 +205,23 @@ internal fun buildCoachPrompt(
         )
         appendLine("- How this session fits the trend — progressing, plateauing, over-reaching, or detraining, with the numbers that show it.")
         appendLine("- A physiological read — what the heart rate, recovery, RPE-vs-heart-rate, and zone split say about fitness and fatigue right now.")
-        appendLine("- Concrete programming — what to do in the next session and across the coming week: load, volume, exercise selection, movement balance.")
+        appendLine("- What to do next — the next session in detail: exercises, sets, reps, load, movement balance. $weekPlan")
         appendLine("- One thing to watch.")
         appendLine(
             "Ground every claim in the numbers above; never invent data you weren't given. This is " +
                 "coaching, not clinical advice — no medical diagnosis or injury prediction.",
+        )
+        appendLine()
+
+        appendLine("PLAIN WORDS")
+        appendLine(
+            "- Write the way a good coach talks to someone after training. Section headers are short " +
+                "everyday phrases, such as \"How it went\", \"Your next session\" or \"One thing to watch\" — " +
+                "never report titles like \"Actionable Programming Strategy\" or \"Key Variable to Monitor\".",
+        )
+        appendLine(
+            "- Choose the everyday word when one exists: \"training load\" rather than \"chronic workload\", " +
+                "\"tired\" rather than \"systemic fatigue\". Keep a technical term only when nothing plainer says it.",
         )
         appendLine()
 
@@ -221,6 +240,42 @@ internal fun buildCoachPrompt(
             "- Use the exact spelling the term appears with in your text, define each term once, and keep " +
                 "each explanation to a single short sentence. The glossary is required, even if short.",
         )
+    }
+
+    /**
+     * How often the athlete really trains, and the ceiling that puts on the plan. The coach used to see
+     * reps per week but never days per week, so someone managing one session a week was told to "aim for
+     * 3 structured sessions": the textbook answer, to someone who had just shown it doesn't fit.
+     *
+     * Their own answer ([chosen]) sets the ceiling when they've given one, otherwise their history does.
+     * Returns the one-line version for the list of what to write.
+     */
+    private fun StringBuilder.appendPlanningLimit(rhythm: TrainingRhythm?, chosen: Int?): String {
+        appendLine("HOW OFTEN THEY REALLY TRAIN — PLAN FOR THIS, NOT FOR AN IDEAL WEEK")
+        rhythm?.let {
+            appendLine("- Days trained per week, last ${it.daysByWeek.size} weeks (oldest→newest, the last one still in progress): ${it.daysByWeek.joinToString(", ")}")
+            if (it.isKnown) appendLine("- That is ${it.phrase}, measured over the last ${it.weeksMeasured} weeks")
+            if (it.usualDays.isNotEmpty()) appendLine("- Usually on ${it.usualDays.joinToString(" and ") { d -> d.getDisplayName(java.time.format.TextStyle.FULL, Locale.ENGLISH) }}")
+            it.typicalMinutes?.let { m -> appendLine("- A typical session lasts $m min") }
+        }
+        val days = chosen ?: rhythm?.days
+        val line = if (days == null) {
+            appendLine("- There isn't enough history yet to know what fits their week. Plan the next session only, and don't prescribe a number of training days.")
+            "Don't prescribe a number of training days per week; it isn't known yet."
+        } else {
+            val dayWord = if (days == 1) "ONE training day" else "$days training days"
+            if (chosen != null) appendLine("- They said ${if (chosen >= TrainingRhythm.OPEN_ENDED) "$chosen or more days" else if (chosen == 1) "1 day" else "$chosen days"} a week is what fits their life right now")
+            appendLine("- HARD LIMIT: plan for at most $dayWord a week. Never tell them to train more often than that: not as a target, an ideal, a next step or a fix.")
+            appendLine("- Treat that number as a fact of their life, like their height. Don't call it a problem, a bottleneck, inconsistency or something to work on, and don't lecture about frequency.")
+            appendLine(
+                "- Get the results from inside ${if (days == 1) "that one session" else "those sessions"}: which movements, how many sets, how heavy, how close to failure, in what order. " +
+                    "Keep ${if (days == 1) "it" else "each"} near their typical length unless there's a clear reason not to.",
+            )
+            if (days == 1) appendLine("- With one session a week, cover the whole body in it and don't refer to a second one.")
+            "The whole plan must fit $dayWord a week."
+        }
+        appendLine()
+        return line
     }
 
     /**

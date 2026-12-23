@@ -161,6 +161,12 @@ Control flows **both ways**. Either device may issue a `ControlPayload`; the rec
 
 The workout you build on the phone is pushed to the watch with the `START` command, so the watch runs the same plan — current exercise, set number, and a rep counter you can bump from the wrist.
 
+**The watch's home screen** has one page per saved workout (swipe up or turn the bezel): what's planned today first, today's result once you've trained, and always a way to just start. It's supplied by [`WatchLibrarySync`](app/src/main/kotlin/com/calistapp/app/data/sync/WatchLibrarySync.kt) as one gzipped [`WatchLibrary`](core/src/main/kotlin/com/calistapp/core/sync/WatchLibrary.kt) over the DataClient, so it's there with the phone away. Days travel as dates, never as "today", so yesterday's copy is still right this morning.
+
+**One number on both wrist and phone.** Reps changed by hand on either device go to the other (`SYNC_REPS`), sets open on last time's reps on both, a hold is logged as the seconds actually held, and effort rated on the watch lands on the phone's record of that set (`RATE_SET`).
+
+**Watch UI.** Everything is laid out on a fixed 225 dp face that scales to the real screen ([`WatchTheme.kt`](wear/src/main/kotlin/com/calistapp/wear/ui/WatchTheme.kt)). [`Glass.kt`](wear/src/main/kotlin/com/calistapp/wear/ui/Glass.kt) draws the ring, the lens and the one orange button that is always the next step; [`Pages.kt`](wear/src/main/kotlin/com/calistapp/wear/ui/Pages.kt) is the swiping. What's underneath is decided by the workout's state, never by navigation. To see it without a paired phone, use the debug-only [`DebugWatchReceiver`](wear/src/debug/kotlin/com/calistapp/wear/debug/DebugWatchReceiver.kt).
+
 The session lives in [`WearSessionManager`](wear/src/main/kotlin/com/calistapp/wear/session/WearSessionManager.kt), which is **application-scoped, not owned by a ViewModel**. That's what lets tracking survive the screen turning off mid-set, and lets a command from the phone start a workout while the watch UI isn't even open. A foreground service holds the process open for the duration.
 
 **Connection status.** [`WatchConnectionMonitor`](app/src/main/kotlin/com/calistapp/app/data/sync/WatchConnectionMonitor.kt) reports the link as one of four states, because they have genuinely different fixes and collapsing them into one "connected" boolean is what makes sync problems feel unexplainable:
@@ -288,7 +294,7 @@ The gallery's muscle and mechanic data is also what `ExerciseIntensity.deriveMet
 ## Notes & roadmap hooks
 
 - **Health Services is alpha.** [`HealthServicesHeartRateSource`](wear/src/main/kotlin/com/calistapp/wear/hr/HealthServicesHeartRateSource.kt) is the *only* file touching that API; everything else depends on the `HeartRateSource` interface.
-- **Known gap:** a workout run on the watch with no phone connected isn't stored — the phone is the system of record. Standalone watch sessions would need Room on `:wear` plus sync-on-reconnect.
+- **Known gap:** a workout run on the watch with no phone connected isn't stored (the watch says so before it starts and again at the end) — the phone is the system of record. Standalone watch sessions would need Room on `:wear` plus sync-on-reconnect.
 - **Plans aren't reusable yet.** `PlanDraftRepository` holds the workout being built in memory; the plan is persisted with the session it ran, but there's no saved-workout library. That'd slot in behind the same interface.
 - **Next:** cross-session progress analysis (`InsightsRepository.analyzeProgress` is already stubbed), and per-exercise progression tracking now that reps are recorded.
 - The default calorie config (`CalorieEngine.Config`) and the correction bounds (`ExerciseIntensity`) are tunable constants.
